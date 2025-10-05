@@ -1,0 +1,192 @@
+#!/usr/bin/env node
+
+/**
+ * Module dependencies.
+ */
+
+var app = require('../app');
+var debug = require('debug')('backend:server');
+var http = require('http');
+var { Server } = require('socket.io');
+const Connection = require('../models/Connection');
+
+/**
+ * Get port from environment and store in Express.
+ */
+
+var port = normalizePort(process.env.PORT || '3000');
+app.set('port', port);
+
+/**
+ * Create HTTP server.
+ */
+
+var server = http.createServer(app);
+
+/**
+ * Listen on provided port, on all network interfaces.
+ */
+
+server.listen(port);
+
+// --- SOCKET.IO SETUP ---
+const io = new Server(server, {
+  cors: {
+    origin: [
+      process.env.FRONTEND_URL || 'http://localhost:5173',
+      'http://127.0.0.1:5173',
+    ],
+    credentials: true,
+  },
+});
+
+// Store online users - use a Map to store socket ID to user ID mapping
+const onlineUsers = new Map(); // socketId -> userId
+const userSockets = new Map(); // userId -> Set of socketIds
+
+io.on('connection', (socket) => {
+  console.log('Socket connected:', socket.id);
+
+  // Handle user online status
+  socket.on('user-online', (userId) => {
+    // Store the mapping
+    onlineUsers.set(socket.id, userId);
+    if (!userSockets.has(userId)) {
+      userSockets.set(userId, new Set());
+    }
+    userSockets.get(userId).add(socket.id);
+    
+    console.log(`User ${userId} is now online via socket ${socket.id}`);
+    console.log('Total online users:', Array.from(userSockets.keys()));
+    
+    // Broadcast to all clients that this user is online
+    socket.broadcast.emit('user-online', userId);
+    // Also send back to the sender to confirm
+    socket.emit('user-online', userId);
+  });
+
+  socket.on('user-offline', (userId) => {
+    // Remove from mappings
+    const socketIds = userSockets.get(userId);
+    if (socketIds) {
+      socketIds.delete(socket.id);
+      if (socketIds.size === 0) {
+        userSockets.delete(userId);
+        console.log(`User ${userId} is now offline. Total online users:`, Array.from(userSockets.keys()));
+        // Broadcast to all clients that this user is offline
+        socket.broadcast.emit('user-offline', userId);
+      }
+    }
+    onlineUsers.delete(socket.id);
+  });
+
+  socket.on('join', async ({ room }) => {
+    socket.join(room);
+    console.log(`Socket ${socket.id} joined room ${room}`);
+    // Send existing messages
+    const conn = await Connection.findById(room);
+    if (conn && conn.messages) {
+      socket.emit('chat-history', conn.messages);
+    }
+  });
+
+  socket.on('leave', ({ room }) => {
+    socket.leave(room);
+    console.log(`Socket ${socket.id} left room ${room}`);
+  });
+
+  socket.on('chat', async (msg) => {
+    if (msg.room) {
+      // Save to DB
+      const conn = await Connection.findById(msg.room);
+      if (conn) {
+        conn.messages.push({ sender: msg.sender, text: msg.text });
+        await conn.save();
+        io.to(msg.room).emit('chat', { sender: msg.sender, text: msg.text, createdAt: new Date() });
+      }
+    }
+  });
+
+  // Handle disconnect
+  socket.on('disconnect', () => {
+    console.log('Socket disconnected:', socket.id);
+    
+    // Clean up online status
+    const userId = onlineUsers.get(socket.id);
+    if (userId) {
+      const socketIds = userSockets.get(userId);
+      if (socketIds) {
+        socketIds.delete(socket.id);
+        if (socketIds.size === 0) {
+          userSockets.delete(userId);
+          console.log(`User ${userId} went offline due to disconnect`);
+          // Broadcast to all clients that this user is offline
+          socket.broadcast.emit('user-offline', userId);
+        }
+      }
+      onlineUsers.delete(socket.id);
+    }
+  });
+});
+
+module.exports.io = io;
+
+/**
+ * Normalize a port into a number, string, or false.
+ */
+
+function normalizePort(val) {
+  var port = parseInt(val, 10);
+
+  if (isNaN(port)) {
+    // named pipe
+    return val;
+  }
+
+  if (port >= 0) {
+    // port number
+    return port;
+  }
+
+  return false;
+}
+
+/**
+ * Event listener for HTTP server "error" event.
+ */
+
+function onError(error) {
+  if (error.syscall !== 'listen') {
+    throw error;
+  }
+
+  var bind = typeof port === 'string'
+    ? 'Pipe ' + port
+    : 'Port ' + port;
+
+  // handle specific listen errors with friendly messages
+  switch (error.code) {
+    case 'EACCES':
+      console.error(bind + ' requires elevated privileges');
+      process.exit(1);
+      break;
+    case 'EADDRINUSE':
+      console.error(bind + ' is already in use');
+      process.exit(1);
+      break;
+    default:
+      throw error;
+  }
+}
+
+/**
+ * Event listener for HTTP server "listening" event.
+ */
+
+function onListening() {
+  var addr = server.address();
+  var bind = typeof addr === 'string'
+    ? 'pipe ' + addr
+    : 'port ' + addr.port;
+  debug('Listening on ' + bind);
+}
